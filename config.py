@@ -12,3 +12,5 @@ MAX_ITERATIONS = 100
 MAX_CONTEXT_SIZE = 131072
 
 CHROMA_DB_PATH = Path(os.getenv("CHROMA_DB_PATH", "./memoire"))
+
+TOOLS_INDEX_PATH = Path(__file__).resolve().parent / "tools_index.json"

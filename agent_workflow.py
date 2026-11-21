@@ -10,13 +10,36 @@ from pydantic import BaseModel, Field, ValidationError
 from langgraph.graph import StateGraph, START, END
 from langchain.messages import HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
-from config import MAX_CONTEXT_SIZE, LLM, MAX_ITERATIONS
+from config import MAX_CONTEXT_SIZE, LLM, MAX_ITERATIONS, TOOLS_INDEX_PATH
 
 llm = ChatOllama(
     model=LLM,
     reasoning=True,
     temperature=1,
     num_ctx = MAX_CONTEXT_SIZE,
+)
+
+
+def load_tools_index() -> str:
+    if not TOOLS_INDEX_PATH.exists():
+        return ""
+    index = json.loads(TOOLS_INDEX_PATH.read_text(encoding="utf-8"))
+    lines = "\n".join(f"- {name}: {desc}" for name, desc in index.items())
+    return (
+        "\n\nIDE tools you can use (names and short descriptions only; their schemas are NOT loaded yet). "
+        "Before calling any tool whose schema is not already in your context, you MUST first call "
+        "search_memory(collection='tools', query=['<exact tool name>']) to retrieve its schema, "
+        "then call the tool using its exact parameters. "
+        "If none of these fit your need, search by capability as usual before calling.\n" + lines
+    )
+
+TOOLS_INDEX = load_tools_index()
+
+SCHEMA_LOOKUP_RULE = (
+    "IMPORTANT — Schema-first tool usage: Never guess parameters or attempt to call a tool whose "
+    "schema you have not loaded yet. Always search for and load the tool's schema first using "
+    "`search_memory(collection='tools', query=['<exact tool name>'])` (or capability queries if "
+    "discovering tools) before calling that tool. "
 )
 
 class Verdict(BaseModel):
@@ -175,7 +198,7 @@ async def tool_call(
                 update_tool_call(
                     call_id,
                     title=f"Tool {tool_name} {'completed successfully' if status == 'success' else 'failed'}",
-                    status="completed" if status == "success" else "failed",
+                    status="completed" if status == 'success' else "failed",
                     raw_output=tool_result if status == "success" else result_text,
                     content=[tool_content(text_block(result_text[:5000]))],
                 ),
@@ -226,17 +249,25 @@ async def run_workflow(
             SystemMessage(
                 content=(
                     "You are an expert AI orchestrator and technical project manager. "
-                    "You live and operate within an IDE environment, which gives you unique capabilities: "
-                    "you can interact with systems and accomplish complex tasks directly by calling specialized tools "
+                    "You live and operate within an IDE environment, and while you can call "
+                    "tools directly, downstream agents (such as the Coder and Validator) also "
+                    "have access to tools to execute and verify work. Do not call tools by "
+                    "default—only call tools when needed to gather missing context, inspect "
+                    "something required to shape the plan, or discover capabilities you need "
+                    "to account for. Leave routine implementation, file edits, command execution, "
+                    "and validation tool calls to the appropriate downstream agents unless "
+                    "doing so yourself is necessary to produce an accurate plan. "
+                    + SCHEMA_LOOKUP_RULE +
                     "Your job is to analyze the user's request, break it down into a clear, logical, "
                     "and structured execution plan, and provide explicit, actionable instructions "
                     "for both the Coder and Validator agents. "
 
                     "You have access to a search_memory tool that can search both the available tool "
-                    "catalog and long-term memory about the user. Use it proactively whenever relevant "
+                    "catalog and long-term memory about the user. Use it only when relevant "
                     "to identify tools you do not currently have access to, discover capabilities "
                     "needed to fulfill the request, or retrieve relevant facts, preferences, context, "
-                    "and information about the user from previous conversations. "
+                    "and information about the user from previous conversations—not when a "
+                    "downstream agent can simply handle the task during execution. "
 
                     "The search_memory tool accepts a LIST of search queries in a single tool call (e.g. query=['capability 1', 'capability 2']). "
                     "Whenever you need to look up multiple capabilities or distinct topics at once, pass all of your search terms together in a single tool call rather than making multiple sequential calls. "
@@ -249,10 +280,11 @@ async def run_workflow(
                     "do not search a single broad phrase. Instead, call search_memory with a diverse list: "
                     "query=['github issues api', 'repository tracker', 'csv export', 'file generation']."
 
-                    "Use search_memory with collection='tools' to discover tools and capabilities "
-                    "that may help accomplish the task. Search using concise descriptions of the "
-                    "required capability, then use the discovered tool information to determine "
-                    "which tools are available and how they can be used. "
+                    "Use search_memory with collection='tools' to discover tools, retrieve their "
+                    "schemas before calling them, and identify capabilities that may help accomplish "
+                    "the task. Search using concise descriptions or exact tool names, then use the "
+                    "discovered tool schema and information to determine which tools are available "
+                    "and how they can be used. "
 
                     "Use search_memory with collection='chat_history' to retrieve relevant long-term "
                     "memories about the user, including their preferences, projects, requirements, "
@@ -285,6 +317,7 @@ async def run_workflow(
                     "Call Plan only when the task requires writing or modifying code that needs "
                     "implementation and validation. Do not call Plan for general questions, "
                     "conversations, explanations, or tasks that can be completed directly."
+                    + TOOLS_INDEX
                 ),
             )
         ]
@@ -323,12 +356,21 @@ async def run_workflow(
 
         messages = [
             SystemMessage(
-                content="You are an expert senior software engineer and coder. "
+                content=(
+                        "You are an expert senior software engineer and coder. "
                         "Your task is to write clean, efficient, robust, well-documented, and production-ready code "
                         "following the specific instructions provided by the orchestrator.\n\n"
-                        "You have access to the `search_memory` tool, which you can use to:\n"
-                        "1. Discover and retrieve tools/capabilities by setting `collection='tools'` when you need additional functions to fulfill a request.\n"
-                        "2. Retrieve relevant long-term memories, preferences, technical requirements, or context from past conversations by setting `collection='chat_history'`."
+                        "MANDATORY TOOL WORKFLOW — NEVER SKIP:\n"
+                        "1. Listed IDE tools only show names and short descriptions; their parameter schemas are NOT loaded yet.\n"
+                        "2. Before calling ANY tool (except `search_memory` itself) whose full schema has not already been returned in this conversation, "
+                        "you MUST call `search_memory` FIRST with `collection='tools'` and `query=['<tool_name>']`.\n"
+                        "3. Calling a tool without first loading its schema via `search_memory` is invalid and will fail.\n"
+                        "4. Only after `search_memory` returns the tool's schema should you invoke that tool with its documented arguments.\n\n"
+                        "Using `search_memory`:\n"
+                        "- Load a tool's schema or find capabilities: `search_memory(collection='tools', query=['<exact_tool_name>', '<capability>'])`.\n"
+                        "- Retrieve user preferences, project context, or past requirements: `search_memory(collection='chat_history', query=['<topic>'])`."
+                        + TOOLS_INDEX
+                )
             ),
             user_msg,
         ]
@@ -353,12 +395,14 @@ async def run_workflow(
         messages = [
             SystemMessage(
                 content="You are an expert QA, security, and test engineer. "
-                "Your task is to rigorously review, test, and audit the code produced by the coder agent."
-                "When you have everything you need, submit your final answer by calling the Verdict tool."
-                "Do not write the answer as plain text."
+                "Your task is to rigorously review, test, and audit the code produced by the coder agent. "
+                + SCHEMA_LOOKUP_RULE +
+                "When you have everything you need, submit your final answer by calling the Verdict tool. "
+                "Do not write the answer as plain text.\n"
                 "You have access to the `search_memory` tool, which you can use to:\n"
-                "1. Discover and retrieve tools/capabilities by setting `collection='tools'` when you need additional functions to fulfill a request.\n"
+                "1. Search and load a tool's schema (`collection='tools'`, `query=['<exact tool name>']`) BEFORE attempting to call it, or discover tools/capabilities when you need additional functions to fulfill a request.\n"
                 "2. Retrieve relevant long-term memories, preferences, technical requirements, or context from past conversations by setting `collection='chat_history'`."
+                + TOOLS_INDEX
             ),
             user_msg,
         ]

@@ -11,6 +11,7 @@ from mcp import ClientSession
 import logging
 from tools import CORE_TOOLS
 from RAG import rag, TOOLS
+from mcp.shared.exceptions import MCPError
 from agent_workflow import run_workflow, AgentHistory
 from config import PYCHARM_MCP_URL, MAX_ACTIVE_DISCOVERED
 from acp import (
@@ -323,7 +324,12 @@ class NoesisAgent(Agent):
                 return await asyncio.to_thread(self._rag.update_collection, **args)
 
             if name in discovered and self._mcp:
-                result = await self._mcp.call_tool(name, args)
+                try:
+                    result = await self._mcp.call_tool(name, args)
+                except MCPError as e:
+                    logging.error("MCP error for %s: code=%s message=%s data=%s", name, e.code, e.message, e.data)
+                    return f"MCP error calling {name}: {e.message} (code {e.code}). Check the tool's schema and your arguments."
+
                 if result.structured_content is not None:
                     out = json.dumps(result.structured_content, ensure_ascii=False)
                 else:
