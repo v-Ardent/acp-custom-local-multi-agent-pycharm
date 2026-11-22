@@ -28,7 +28,7 @@ class rag:
         return f"updated {id}"
 
 
-    def search_memory(self, query: list[str], collection: str, n_results: int = 3, contains: str | None = None):
+    def search_memory(self, query: list[str], collection: str, n_results: int = 1, contains: str | None = None):
         """Semantic search per query. Returns a list of hit lists: list[list[dict]]."""
         if collection not in (TOOLS, CHAT_HISTORY):
             raise ValueError(f"Unknown collection '{collection}'")

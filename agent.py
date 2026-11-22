@@ -162,7 +162,7 @@ class NoesisAgent(Agent):
             async with httpx.AsyncClient(headers=headers, timeout=30.0) as http_client:
                 async with streamable_http_client(url, http_client=http_client) as streams:
                     async with ClientSession(streams[0], streams[1]) as mcp:
-                        await mcp.initialize()
+                        await asyncio.wait_for(mcp.initialize(), timeout=15)
                         self._ollama_tools = list(CORE_TOOLS)
                         self._mcp = mcp
                         self._mcp_ready.set()
@@ -179,6 +179,33 @@ class NoesisAgent(Agent):
             self._mcp = None
             self._mcp_ready.set()
 
+
+    async def _reset_mcp(self) -> None:
+        """Stop any running MCP task so the next _get_mcp() reconnects with fresh config."""
+        if self._mcp_task and not self._mcp_task.done():
+            self._mcp_stop.set()
+            try:
+                await self._mcp_task
+            except BaseException:
+                pass
+        self._mcp_task = None
+
+    async def _apply_mcp_servers(self, mcp_servers) -> None:
+        for s in mcp_servers or []:
+            if isinstance(s, HttpMcpServer):
+                old = self._mcp_cfg
+                changed = (
+                    old is None
+                    or old.url != s.url
+                    or [(h.name, h.value) for h in (old.headers or [])]
+                    != [(h.name, h.value) for h in (s.headers or [])]
+                )
+                self._mcp_cfg = s
+                logging.info("MCP server from client: name=%s url=%s", s.name, s.url)
+                if changed:
+                    await self._reset_mcp()
+                return
+        logging.warning("No HttpMcpServer received from client; keeping existing/fallback config")
 
     def _active_tools(self, session_id: str) -> list[dict]:
         return self._ollama_tools + list(self._discovered.get(session_id, {}).values())
@@ -263,16 +290,7 @@ class NoesisAgent(Agent):
         self._sessions.add(session_id)
         self.session_history.setdefault(session_id, AgentHistory())
 
-        for s in mcp_servers or []:
-            if isinstance(s, HttpMcpServer):
-                self._mcp_cfg = s
-                logging.info(
-                    "MCP server from client: name=%s url=%s headers=%s",
-                    s.name, s.url, [h.name for h in (s.headers or [])],
-                )
-                break
-        else:
-            logging.warning("No HttpMcpServer received from client; falling back to PYCHARM_MCP_URL")
+        await self._apply_mcp_servers(mcp_servers)
 
         return NewSessionResponse(sessionId=session_id, configOptions=None, _meta=None)
 
@@ -287,7 +305,8 @@ class NoesisAgent(Agent):
     ) -> LoadSessionResponse | None:
         """Register an existing session so it can continue processing requests."""
         logging.info("Received load session request %s", session_id)
-        self._sessions.add(session_id)
+        self.session_history.setdefault(session_id, AgentHistory())
+        await self._apply_mcp_servers(mcp_servers)
         return LoadSessionResponse(_meta=None, configOptions=None)
 
 
