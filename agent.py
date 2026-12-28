@@ -36,6 +36,7 @@ from acp.schema import (
     AgentAuthCapabilities, LogoutCapabilities, SessionDeleteCapabilities, AcpMcpServer,
     TextContentBlock, ImageContentBlock, AudioContentBlock, ResourceContentBlock
 )
+from prompt_metrics import PromptMetrics
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 ERROR_LOG_PATH = PROJECT_ROOT / "agent_errors.log"
@@ -156,6 +157,7 @@ class NoesisAgent(Agent):
             else:
                 url = PYCHARM_MCP_URL
                 headers = {}
+
 
             logging.info("Connecting to MCP at %s (header names: %s)", url, list(headers))
 
@@ -360,22 +362,46 @@ class NoesisAgent(Agent):
             logging.exception("tool %s failed (args=%s)", name, args)
             return f"Error calling {name}: {e}"
 
-
     async def prompt(self, session_id: str, prompt: Any, **kwargs: Any) -> PromptResponse:
-        """Process a user prompt through the workflow and return the completion response."""
         self._sessions.add(session_id)
+
         prompt = acp_to_langchain_blocks(prompt)
+
+        metrics = PromptMetrics(session_id=session_id, prompt=prompt)
+
+        workflow_started = False
 
         try:
             await self._get_mcp()
-            await run_workflow(prompt, self._send, session_id, self._call_tool, self._active_tools, self.session_history)
 
+            workflow_started = True
 
-        except Exception as exc:
-            logging.exception("Prompt failed for session %s", session_id)
-            await self._send(
-                session_id, update_agent_message_text(str(exc))
+            await run_workflow(
+                prompt,
+                self._send,
+                session_id,
+                self._call_tool,
+                self._active_tools,
+                self.session_history,
+                metrics=metrics,
             )
+
+        except BaseException as exc:
+            metrics.error = f"{type(exc).__name__}: {exc}"
+
+            if not workflow_started:
+                try:
+                    metrics.save()
+
+                except Exception:
+                    logging.exception("Failed to save prompt metrics")
+
+            if not isinstance(exc, Exception):
+                raise
+
+            logging.exception("Prompt failed for session %s", session_id)
+
+            await self._send(session_id, update_agent_message_text(str(exc)))
 
         return PromptResponse(stop_reason="end_turn", usage=None, field_meta=None)
 

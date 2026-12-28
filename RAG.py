@@ -38,7 +38,7 @@ class rag:
             raise ValueError(f"Collection '{collection}' not found") from e
 
         if col.count() == 0:
-            return [[] for _ in query]
+            return []
 
         where_document: dict | None = None
         if contains:
@@ -123,8 +123,15 @@ async def add_mcp_tools_to_collection(store: rag) -> None:
 
 
 if __name__ == "__main__":
-    pass
     """
     run this one time to store the pycharm_MCP into the chromaDB : asyncio.run(add_mcp_tools_to_collection(rag()))
     """
-    #asyncio.run(add_mcp_tools_to_collection(rag()))
+    store = rag()
+    asyncio.run(add_mcp_tools_to_collection(store))
+    print(
+        store.search_memory(
+            query=["read"],
+            collection=TOOLS,
+            n_results=1,
+        )
+    )

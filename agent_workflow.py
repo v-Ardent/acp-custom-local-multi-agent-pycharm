@@ -11,6 +11,8 @@ from langgraph.graph import StateGraph, START, END
 from langchain.messages import HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
 from config import MAX_CONTEXT_SIZE, LLM, MAX_ITERATIONS, TOOLS_INDEX_PATH
+from time import perf_counter
+from prompt_metrics import PromptMetrics
 
 llm = ChatOllama(
     model=LLM,
@@ -114,6 +116,7 @@ async def tool_call(
     require_schema: bool = False,
     session_history: dict[str, AgentHistory] | None = None,
     agent_name: str = "",
+    metrics: PromptMetrics | None = None,
 ):
     """Tool loop. If output_schema is given, the model submits its final answer by
     calling a tool named after the schema, so no extra structured-output call is needed."""
@@ -161,6 +164,18 @@ async def tool_call(
             payload = answer.model_dump() if isinstance(answer, BaseModel) else answer
             logging.info(payload)
 
+            if metrics:
+                metrics.get_agent(agent_name)["structured_answer"] = payload
+                metrics.record_event(
+                    agent_name,
+                    "structured_answer",
+                    {
+                        "schema": final["name"],
+                        "arguments": final["args"],
+                        "result": payload,
+                    },
+                )
+
             await send_to_acp(
                 session_id,
                 update_tool_call(
@@ -185,11 +200,45 @@ async def tool_call(
                                 status="in_progress", raw_input=arguments),
             )
 
+            tool_start_time = perf_counter()
+            if metrics:
+                metrics.record_event(
+                    agent_name,
+                    "tool_started",
+                    {
+                        "tool_name": tool_name,
+                        "arguments": arguments,
+                        "call_id": call_id,
+                    },
+                )
+
             try:
-                tool_result = await tool_call_rag(session_id, tool_name, arguments)
+                tool_result = await tool_call_rag(
+                    session_id,
+                    tool_name,
+                    arguments,
+                )
+
+                if isinstance(tool_result, str) and tool_result.startswith(("Error", "MCP error", "Tool error")):
+                    status = "error"
+
             except Exception as exc:
                 status = "error"
                 tool_result = f"Error executing tool {tool_name}: {exc}"
+
+            finally:
+                tool_duration = perf_counter() - tool_start_time
+
+                if metrics:
+                    metrics.record_tool(
+                        agent_name=agent_name,
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        result=locals().get("tool_result"),
+                        duration=tool_duration,
+                        status=status,
+                        call_id=call_id,
+                    )
 
             result_text = tool_result if isinstance(tool_result, str) else json.dumps(tool_result, default=str)
 
@@ -225,10 +274,17 @@ async def run_workflow(
     user_prompt: list[dict],
     send_to_acp: Callable[[str, Any], Coroutine[Any, Any, None]],
     session_id: str,
-    tool_call_rag: Callable[[str, str, dict[str, Any]], Coroutine[Any, Any, str]],
+    tool_call_rag: Callable[[str, str, dict[str, Any]],Coroutine[Any, Any, str]],
     tools: Callable[[str], list[dict[Any, Any]]],
-    session_history : dict[str, AgentHistory]
+    session_history: dict[str, AgentHistory],
+    metrics: PromptMetrics | None = None,
 ):
+    if metrics is None:
+        metrics = PromptMetrics(
+            session_id=session_id,
+            prompt=user_prompt,
+        )
+
     session_history = session_history if session_history is not None else {}
     turns = session_history.setdefault("orchestrator", {}).setdefault("turns", [])
 
@@ -336,8 +392,20 @@ async def run_workflow(
         else:
             messages.append(build_user_message(state.user_prompt))
 
-        result = await tool_call(MAX_ITERATIONS, llm, tools, messages, session_id, tool_call_rag, send_to_acp,
-                                 output_schema=Plan, require_schema=False, agent_name="orchestrator", session_history=session_history)
+        result = await tool_call(
+            MAX_ITERATIONS,
+            llm,
+            tools,
+            messages,
+            session_id,
+            tool_call_rag,
+            send_to_acp,
+            output_schema=Plan,
+            require_schema=False,
+            agent_name="orchestrator",
+            session_history=session_history,
+            metrics=metrics,
+        )
 
         if isinstance(result, Plan):
             return {"plan": result, "iterations": state.iterations + 1}
@@ -375,7 +443,19 @@ async def run_workflow(
             user_msg,
         ]
 
-        result = await tool_call(MAX_ITERATIONS, llm, tools, messages, session_id, tool_call_rag, send_to_acp, require_schema=False, agent_name="coder", session_history=session_history)
+        result = await tool_call(
+            MAX_ITERATIONS,
+            llm,
+            tools,
+            messages,
+            session_id,
+            tool_call_rag,
+            send_to_acp,
+            require_schema=False,
+            agent_name="coder",
+            session_history=session_history,
+            metrics=metrics,
+        )
         return {"completed_task": [{"agent": "coder", "output": result.content}]}
 
 
@@ -407,7 +487,20 @@ async def run_workflow(
             user_msg,
         ]
 
-        verdict = await tool_call(MAX_ITERATIONS, llm, tools, messages, session_id, tool_call_rag, send_to_acp, output_schema=Verdict, require_schema=True, agent_name="validator", session_history=session_history)
+        verdict = await tool_call(
+            MAX_ITERATIONS,
+            llm,
+            tools,
+            messages,
+            session_id,
+            tool_call_rag,
+            send_to_acp,
+            output_schema=Verdict,
+            require_schema=True,
+            agent_name="validator",
+            session_history=session_history,
+            metrics=metrics,
+        )
 
         return {
             "is_validated": verdict.is_validated if isinstance(verdict, Verdict) else False,
@@ -516,33 +609,75 @@ async def run_workflow(
     answer_parts: list[str] = []
 
     try:
-        async for chunk, metadata in graph.astream({"user_prompt": user_prompt, "session_id": session_id}, stream_mode="messages"):
-            node = metadata.get("langgraph_node")
+        async for chunk, metadata in graph.astream(
+                {
+                    "user_prompt": user_prompt,
+                    "session_id": session_id,
+                },
+                stream_mode="messages",
+        ):
+            node = metadata.get("langgraph_node") or "unknown"
 
             if node != current_node:
+                if current_node is not None:
+                    metrics.record_event(
+                        current_node,
+                        "agent_finished",
+                    )
+
                 current_node = node
 
+                metrics.record_event(current_node, "agent_started")
+
+            # Record tokens, thinking and answers from every agent.
+            metrics.record_chunk(current_node, chunk)
+
             reasoning = chunk.additional_kwargs.get("reasoning_content")
+
             if reasoning:
                 await send_to_acp(
                     session_id,
-                    update_agent_thought(TextContentBlock(text=reasoning, type="text", field_meta=None)),
+                    update_agent_thought(
+                        TextContentBlock(
+                            text=reasoning,
+                            type="text",
+                            field_meta=None,
+                        )
+                    ),
                 )
 
             if current_node not in ("coder", "validator") and isinstance(chunk.content, str) and chunk.content:
-                await send_to_acp(
-                    session_id, update_agent_message_text(chunk.content)
-                )
+                await send_to_acp(session_id, update_agent_message_text(chunk.content),)
 
             if current_node in ("orchestrator", "synthesizer") and isinstance(chunk.content, str) and chunk.content:
                 answer_parts.append(chunk.content)
 
-            if getattr(chunk, "usage_metadata", None) and current_node == "orchestrator":
-                um = chunk.usage_metadata
-                used = (um.get("input_tokens") or 0) + (um.get("output_tokens") or 0)
+            usage = getattr(chunk, "usage_metadata", None)
 
-                if current_node == "orchestrator":
-                    session_history["orchestrator"]["context_used"] = used
-                    await send_usage(used)
+            if usage and current_node == "orchestrator":
+                used = ((usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0))
+                session_history["orchestrator"]["context_used"] = used
+                await send_usage(used)
+
+    except BaseException as exc:
+        metrics.error = f"{type(exc).__name__}: {exc}"
+        raise
+
     finally:
-        turns.append({"prompt": user_prompt, "answer": "".join(answer_parts)})
+        if current_node is not None:
+            metrics.record_event(
+                current_node,
+                "agent_finished",
+            )
+
+        final_answer = "".join(answer_parts)
+        turns.append({
+            "prompt": user_prompt,
+            "answer": final_answer,
+        })
+
+        try:
+            metrics.save(final_answer=final_answer)
+
+        except Exception:
+            logging.exception("Failed to save prompt metrics")

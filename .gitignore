@@ -3,3 +3,4 @@ memoire
 .env
 .env.*
 __pycache__/
+prompt_metrics/
